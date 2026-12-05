@@ -37,19 +37,13 @@ func newUsageEnv(t *testing.T) *usageEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	var uid string
-	if err := pool.QueryRow(ctx, `SELECT id::text FROM identity_users LIMIT 1`).Scan(&uid); err != nil {
-		t.Skip("no identity user")
-	}
+	uid := uuid.NewString() // users and workspaces are ids from other services: nothing to insert
 	e := &usageEnv{t: t, pool: pool, st: NewFromPool(pool, nil), ws: uuid.NewString(), user: uid, prov: "ut" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")}
-	if _, err := pool.Exec(ctx, `INSERT INTO workspace_workspaces (id, kind, name, created_by) VALUES ($1,'family','ut-usage',$2)`, e.ws, uid); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := pool.Exec(ctx, `INSERT INTO integration_providers (id, name, spec) VALUES ($1,'Test EVN','{}')`, e.prov); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = pool.Exec(ctx, `DELETE FROM workspace_workspaces WHERE id=$1`, e.ws)
+		_, _ = pool.Exec(ctx, `DELETE FROM integration_changes WHERE workspace_id=$1`, e.ws)
 		_, _ = pool.Exec(ctx, `DELETE FROM integration_connections WHERE provider_id=$1`, e.prov)
 		_, _ = pool.Exec(ctx, `DELETE FROM integration_providers WHERE id=$1`, e.prov)
 	})

@@ -26,7 +26,7 @@ Run the service alone (after `make db` at the root, and with identity, workspace
 cd integration
 cp .env.example .env   # fill INTEGRATION_CLIENT_SECRET and INTEGRATION_CREDENTIAL_KEYS (step 2), then export the file
 make run
-make test              # go test -race ./... with INTEGRATION_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/app?sslmode=disable
+make test              # go test -race ./... with INTEGRATION_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/integration?sslmode=disable
 ```
 
 The database tests share the database with a running stack: the test worker only claims the connections of its own workspace, and the running worker can still pick up the test's connection while the test provider is enabled and make `TestFlow` fail now and then, so prefer a throwaway database or `WITH_INTEGRATION=0`. Without `INTEGRATION_TEST_POSTGRES_URL` the database tests are skipped; the rest (engine, kinds, sealer, docs) always run.
@@ -59,7 +59,10 @@ Release order: `protos` → `db-migration` → `gocommon` → `integration` → 
    in `db-migration`.
 2. **Identity `SETUP_CONFIG`** (`scripts/local.sh` locally, `mm-deploy/applications/<env>/identity.yaml` in the clusters):
    the client `integration` (service_registrar), exchange policies gatekeeper→integration, integration→workspace,
-   integration→identity, billing→integration, and the role `integration_record_reader` on the client `billing`.
+   integration→identity, billing→integration, and the role `integration_record_reader` on the client `billing`. The client
+   `integration` also needs `identity_user_purger` (purge of deleted accounts) and `workspace_directory_reader` (the
+   orphan sweep, `INTEGRATION_ORPHAN_SWEEP_EVERY`, asks the workspace service which workspaces exist as the service
+   itself; without the role the sweep fails with a permission error and removes nothing; `0` turns it off).
 3. **Gateway** (`gatekeeper/routes.yaml`): the `/api/integration/...` routes and the capabilities `integration.use` and
    `integration.admin`; the upstream `integration` in `charts/gatekeeper/values.yaml`; then `make descriptors` in
    `gatekeeper` and `go test ./...`. `ListChanges` and `GetRecords` have no route on purpose.
@@ -202,7 +205,7 @@ terms of use, then Test and enable.
 3. Read the data, either:
    - from a service: `gocommon/integrationclient` (`New(conn)` on a connection with `grpcclient.WithServiceToken`, and `Fake`
      for tests): `ListChanges(ctx, "evn", cursor, 200)` and `GetRecords(...)`; keep the cursor in your own table (see
-     `billing_integration_cursor`) and treat a cursor below `min_available_id-1` or above `max_available_id` as lost. The
+     `billing_integration_cursor`, a table of billing: integration never reads it, and you never read `integration_*` tables, only these RPCs) and treat a cursor below `min_available_id-1` or above `max_available_id` as lost. The
      settings the user gave for your consumer arrive in the payload as `_settings`.
    - from a frontend: `ListRecords` (`GET /api/integration/workspaces/{workspace_id}/connections/{connection_id}/records?kind=usage&granularity=day&from=2026-03-01&to=2026-03-31`)
      with `integration.use`; the UI parts are in `web/packages/integration-client` (`integrationApi`, `ConnectionsPage`,
