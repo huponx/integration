@@ -458,13 +458,20 @@ func (s *Service) AdminValidateSpec(_ context.Context, req *integrationv1.AdminV
 
 // ResetWorkspaceData is called by the workspace service as itself (the role integration_workspace_resetter), outside any
 // workspace: the workspace service has checked that the caller owns a personal workspace, and the permission
-// integration:workspace:reset is the guard. Idempotent.
+// integration:workspace:reset is the guard. Idempotent. With remove (the workspace is being deleted) the audit rows of
+// the workspace go too.
 func (s *Service) ResetWorkspaceData(ctx context.Context, req *integrationv1.ResetWorkspaceDataRequest) (*integrationv1.ResetWorkspaceDataResponse, error) {
 	id := req.GetWorkspaceId()
 	if _, err := uuid.Parse(id); err != nil {
 		return nil, apperror.InvalidArgument("workspace_id must be a uuid")
 	}
-	owners, err := s.st.ResetWorkspace(ctx, id)
+	var owners []string
+	var err error
+	if req.GetRemove() {
+		owners, err = s.st.DeleteWorkspace(ctx, id)
+	} else {
+		owners, err = s.st.ResetWorkspace(ctx, id)
+	}
 	if err != nil {
 		return nil, err
 	}

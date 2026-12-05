@@ -88,6 +88,10 @@ type Integration struct {
 	ChangeRetention time.Duration `env:"INTEGRATION_CHANGE_RETENTION" envDefault:"720h"`
 	// AuditRetention is how long the audit trail (connections, syncs, login failures) is kept; 0 keeps it for ever.
 	AuditRetention time.Duration `env:"INTEGRATION_AUDIT_RETENTION" envDefault:"8760h"`
+	// OrphanSweepEvery is how often the data of workspaces that no longer exist is removed (the workspace service is
+	// asked about every workspace id integration holds rows for); 0 turns the sweep off, otherwise at least 10m. It
+	// needs the role workspace_directory_reader for the client of this service.
+	OrphanSweepEvery time.Duration `env:"INTEGRATION_ORPHAN_SWEEP_EVERY" envDefault:"6h"`
 }
 
 // Addr is the gRPC listen address.
@@ -151,6 +155,9 @@ func (c Integration) Validate() error {
 		if err := httpURL("INTEGRATION_USAGE_WEB_ORIGIN", c.UsageWebOrigin); err != nil {
 			return err
 		}
+	}
+	if c.OrphanSweepEvery != 0 && c.OrphanSweepEvery < 10*time.Minute {
+		return fmt.Errorf("INTEGRATION_ORPHAN_SWEEP_EVERY must be 0 (off) or at least 10m")
 	}
 	if c.MembershipTTL < 0 || c.MembershipTTL > time.Minute {
 		return fmt.Errorf("INTEGRATION_MEMBERSHIP_TTL must be between 0 and 1m")

@@ -12,6 +12,7 @@ import (
 	"github.com/huponx/gocommon/config"
 	"github.com/huponx/gocommon/grpcclient"
 	"github.com/huponx/gocommon/grpcserver"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/jwtx"
 	"github.com/huponx/gocommon/logging"
 	gometrics "github.com/huponx/gocommon/metrics"
@@ -155,6 +156,7 @@ func main() {
 	integrationv1.RegisterIntegrationServiceServer(srv.GRPC, service.New(st, members, engine, consumers, service.WithManualSyncGap(cfg.ManualSyncMinGap), service.WithBus(bus), service.WithSessionTTL(cfg.SessionTTL)))
 
 	var registrar permsync.Registrar
+	var purger identityclient.Purger
 	if cfg.IdentityAddr != "" {
 		regConn, err := grpcclient.Dial(ctx, cfg.IdentityAddr, append(clientTLS(cfg, cfg.IdentityInsecure),
 			grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.IdentityInsecure),
@@ -164,6 +166,7 @@ func main() {
 		}
 		defer regConn.Close()
 		registrar = identityv1.NewIdentityServiceClient(regConn)
+		purger = identityclient.NewPurgeClient(regConn)
 	}
 
 	lis, err := net.Listen("tcp", cfg.Addr())
@@ -180,7 +183,21 @@ func main() {
 		deps := worker.Deps{Store: st, Engine: engine, Log: log, Bus: bus, Config: worker.Config{
 			SyncEvery: cfg.SyncEvery, Lease: cfg.Lease, Batch: cfg.SyncBatch, Concurrency: cfg.SyncConcurrency,
 			MaxFailuresPerDay: cfg.MaxFailuresPerDay, ChangeRetention: cfg.ChangeRetention, AuditRetention: cfg.AuditRetention, ChallengeTTL: cfg.ChallengeTTL,
+			OrphanSweepEvery: cfg.OrphanSweepEvery,
 		}}
+		deps.Purger = purger
+		// the orphan sweep asks the workspace service about any workspace, so it calls as this service (role
+		// workspace_directory_reader), not on behalf of a user
+		if cfg.OrphanSweepEvery > 0 {
+			dirConn, err := grpcclient.Dial(ctx, cfg.WorkspaceAddr, append(clientTLS(cfg, cfg.WorkspaceInsecure),
+				grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.WorkspaceInsecure),
+				grpcclient.WithServiceToken(exch, cfg.WorkspaceAudience))...)
+			if err != nil {
+				log.Fatal("workspace directory client", zap.Error(err))
+			}
+			defer dirConn.Close()
+			deps.Directory = workspaceclient.NewDirectoryClient(dirConn, 0)
+		}
 		if notifier != nil { // a nil *Notifier inside the interface would not be nil
 			deps.Notifier = notifier
 		}
