@@ -137,18 +137,11 @@ func newEnv(t *testing.T, fake *fakeEVN) *env {
 	}
 	t.Cleanup(pool.Close)
 	ctx := context.Background()
-	var uid string
-	if err := pool.QueryRow(ctx, `SELECT id::text FROM identity_users LIMIT 1`).Scan(&uid); err != nil {
-		t.Skip("no identity user")
-	}
+	uid := uuid.NewString()
 	ws := uuid.NewString()
-	if _, err := pool.Exec(ctx, `INSERT INTO workspace_workspaces (id, kind, name, created_by) VALUES ($1,'family','it-test',$2)`, ws, uid); err != nil {
-		t.Fatal(err)
-	}
 	prov := "it" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 	t.Cleanup(func() {
 		_, _ = pool.Exec(ctx, `DELETE FROM integration_changes WHERE workspace_id=$1`, ws)
-		_, _ = pool.Exec(ctx, `DELETE FROM workspace_workspaces WHERE id=$1`, ws)
 		_, _ = pool.Exec(ctx, `DELETE FROM integration_connections WHERE provider_id=$1`, prov)
 		_, _ = pool.Exec(ctx, `DELETE FROM integration_providers WHERE id=$1`, prov)
 	})

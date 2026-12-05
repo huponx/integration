@@ -99,6 +99,17 @@ Ports: gRPC **9097**, metrics **9112**. Every variable is in `.env.example`.
 | `INTEGRATION_MAX_FAILURES_PER_DAY` | `12` | failures per UTC day before waiting for tomorrow |
 | `INTEGRATION_CHANGE_RETENTION` | `720h` | how long changes are kept |
 | `INTEGRATION_AUDIT_RETENTION` | `8760h` | how long the audit trail is kept; `0` keeps it for ever |
+| `INTEGRATION_ORPHAN_SWEEP_EVERY` | `6h` | how often the worker removes what the service still holds for workspaces that no longer exist (see below); `0` turns it off, otherwise at least `10m`. Needs the role `workspace_directory_reader` for the client `integration`, and runs only with the worker (`INTEGRATION_WORKER_ENABLED`) |
+
+## Data it owns, and what it never reads
+
+The service owns the `integration_*` tables only (providers, connections with their sealed credentials, sync state, records, the change log and its counter, the audit trail). `workspace_id`, `owner_id` and `actor_id` are plain uuid columns without a foreign key: the workspaces and the users belong to other services, and the service reads them only through RPC (`workspaceclient` to check a membership, `identityclient` for deleted accounts). No SQL touches `workspace_*` or `identity_*` tables.
+
+What it cleans up itself, since nothing cascades from the other services any more:
+
+- **A workspace is reset or deleted:** the workspace service calls `ResetWorkspaceData` (role `integration_workspace_resetter`). With `remove = true` (the workspace is being deleted) it also deletes the audit rows of the workspace. Idempotent.
+- **An account is deleted:** every 10 minutes the worker asks identity for the deleted users it has not purged (`ListDeletedUsers`), deletes the connections they own (sealed credentials, sync state, records and changes with them), clears `integration_audit.actor_id` and marks the user purged (`MarkUserPurged`). The client needs the role `identity_user_purger` and the service name `integration` must be in `IDENTITY_PURGE_SERVICES` for identity to delete the user row. No new variable: it uses the identity connection of the permission sync (`INTEGRATION_IDENTITY_ADDR`).
+- **The orphan sweep:** no foreign key removes the rows of a workspace that was deleted, so something can be left behind (a delete that stopped half way while a service was down, or a page that was still open when its workspace went away). Every `INTEGRATION_ORPHAN_SWEEP_EVERY` (first run after one interval) the worker lists the workspace ids found in any `integration_` table with a `workspace_id` column (`Store.WorkspaceIDs`, from the catalog, so a new table is covered), asks the workspace service which of them exist (`workspaceclient.Sweeper`, as the service itself with the role `workspace_directory_reader`, not on behalf of a user) and removes the data of the others with the same code as `ResetWorkspaceData` with `remove = true`. It removes nothing on a guess: a workspace counts as gone only after an uncached lookup says NOT_FOUND, any other error of the workspace service stops the run, a page of ten or more ids that the workspace service knows none of is refused (wrong database), and one run removes at most 20 workspaces. It logs one line per run (`orphan sweep`, with `checked` and `removed`).
 
 ## Setup (one time)
 

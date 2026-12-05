@@ -10,8 +10,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/realtime"
 	"github.com/huponx/gocommon/worker"
+	"github.com/huponx/gocommon/workspaceclient"
 	"github.com/huponx/integration/internal/live"
 	"github.com/huponx/integration/internal/provider"
 	"github.com/huponx/integration/internal/store"
@@ -32,6 +34,8 @@ type Config struct {
 	WorkspaceID string
 	// ChallengeTTL is how long the user has to answer a code the provider asked for (default 10m).
 	ChallengeTTL time.Duration
+	// OrphanSweepEvery is how often the data of deleted workspaces is swept (0: never).
+	OrphanSweepEvery time.Duration
 }
 
 // Notifier tells the owner of a connection that it stopped and needs them (internal/notify; a fake in tests).
@@ -50,6 +54,10 @@ type Deps struct {
 	Notifier Notifier
 	// Bus tells the devices of the owner that a sync finished or failed (nil: nothing is published).
 	Bus *realtime.Bus
+	// Purger is identity as seen by the cleanup of deleted accounts (nil: the connections of deleted users stay).
+	Purger identityclient.Purger
+	// Directory is the workspace service as seen by the orphan sweep (nil: the sweep does not run).
+	Directory workspaceclient.Directory
 }
 
 // Worker runs the loops.
@@ -85,7 +93,70 @@ func Start(ctx context.Context, d Deps) *Worker {
 	w := New(d)
 	go worker.Every(ctx, w.d.Config.SyncEvery, w.Tick, worker.RunImmediately(), worker.EveryLogger(w.d.Log))
 	go worker.Every(ctx, time.Hour, w.purge, worker.EveryLogger(w.d.Log))
+	if w.d.Purger != nil {
+		go worker.Every(ctx, 10*time.Minute, w.PurgeDeletedUsers, worker.RunImmediately(), worker.EveryLogger(w.d.Log))
+	}
+	if w.d.Directory != nil && w.d.Config.OrphanSweepEvery > 0 {
+		go worker.Every(ctx, w.d.Config.OrphanSweepEvery, w.SweepOrphans, worker.EveryLogger(w.d.Log))
+	}
 	return w
+}
+
+// SweepOrphans removes what integration holds for workspaces the workspace service does not know (see
+// workspaceclient.Sweeper for the safeguards). A delete that stopped half way, or a page that was open when its workspace
+// was deleted, leaves such rows now that no foreign key removes them.
+func (w *Worker) SweepOrphans(ctx context.Context) error {
+	if w.d.Directory == nil {
+		return nil
+	}
+	res, err := workspaceclient.Sweeper{
+		Dir:  w.d.Directory,
+		List: w.d.Store.WorkspaceIDs,
+		Remove: func(ctx context.Context, id string) error {
+			_, err := w.d.Store.DeleteWorkspace(ctx, id)
+			return err
+		},
+	}.Run(ctx)
+	if err != nil {
+		w.d.Log.Warn("orphan sweep stopped", zap.Int("checked", res.Checked), zap.Strings("removed", res.Removed), zap.Error(err))
+		return err
+	}
+	w.d.Log.Info("orphan sweep", zap.Int("checked", res.Checked), zap.Strings("removed", res.Removed))
+	return nil
+}
+
+// PurgeService is the name this service marks deleted users with in identity.
+const PurgeService = "integration"
+
+const purgeBatch = 100
+
+// PurgeDeletedUsers deletes the connections of the accounts identity reports as deleted and marks them purged.
+func (w *Worker) PurgeDeletedUsers(ctx context.Context) error {
+	after := ""
+	for {
+		users, err := w.d.Purger.ListDeleted(ctx, PurgeService, after, purgeBatch)
+		if err != nil {
+			return err
+		}
+		if len(users) == 0 {
+			return nil
+		}
+		for _, u := range users {
+			after = u.ID
+			for done := false; !done; {
+				var n int
+				if n, done, err = w.d.Store.PurgeUser(ctx, u.ID, purgeBatch); err != nil {
+					return err
+				}
+				if n > 0 {
+					w.d.Log.Info("purged connections of a deleted user", zap.String("user", u.ID), zap.Int("count", n))
+				}
+			}
+			if err := w.d.Purger.MarkPurged(ctx, PurgeService, u.ID, true); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 func (w *Worker) purge(ctx context.Context) error {
