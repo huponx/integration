@@ -75,6 +75,7 @@ A spec is JSON:
 
 | Field | Meaning |
 |---|---|
+| `category` | optional, what the provider is about: `electricity`, `water`, `internet`... (lower case letters, digits, `_`; at most 32). An app lists only the providers of its own category (the electricity web app asks for `electricity`); a provider without one appears in none of them. Set it when a provider is added: the seed never rewrites a provider that exists (migration V87 gave `evn` and `nozza` theirs) |
 | `allowedHosts` | the only hosts the engine may call (exact names; every URL must start with `https://<one of them>`) |
 | `insecureHosts` | optional, hosts of `allowedHosts` that may be called over `http://` (a provider with no valid https, such as Nozza). The credentials then cross the network in the clear: use it only when the provider leaves no choice. Private addresses stay refused |
 | `fields` | the form of the user: `{key, label?, secret?, optional?}`. Secret fields are sealed. Not allowed: `from`, `to`, `cursor`, `item` |

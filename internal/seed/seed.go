@@ -20,6 +20,7 @@ import (
 // reads the answer of the one before, so the customers are asked again in between).
 // The provider is added disabled: test it with a real login in the admin app, then enable it.
 const EVNCPC = `{
+  "category": "electricity",
   "allowedHosts": ["cskh-api.cpc.vn"],
   "fields": [
     {"key": "username", "label": "Username"},
@@ -119,6 +120,7 @@ const EVNCPC = `{
 // provider offers no filter, so "where" keeps the ones not deleted and either unpaid (always followed) or whose period
 // ended inside the window (a year on the first run, 120 days after).
 const Nozza = `{
+  "category": "building",
   "allowedHosts": ["serviceclient.niceoffice.vn"],
   "insecureHosts": ["serviceclient.niceoffice.vn"],
   "fields": [

@@ -27,6 +27,8 @@ func TestPermissionsOfTheMethods(t *testing.T) {
 		"AdminTestProvider": "integration:provider:admin", "AdminValidateSpec": "integration:provider:admin",
 		// asked by a consuming service as itself (the role integration_record_reader), never by a user
 		"ListChanges": "integration:record:read", "GetRecords": "integration:record:read",
+		// the workspace service as itself (the role integration_workspace_resetter), for a personal workspace that starts again
+		"ResetWorkspaceData": "integration:workspace:reset",
 	}
 	if n := len(integrationv1.IntegrationService_ServiceDesc.Methods) + len(integrationv1.IntegrationService_ServiceDesc.Streams); len(cases) != n {
 		t.Errorf("the table lists %d methods of %d", len(cases), n)
