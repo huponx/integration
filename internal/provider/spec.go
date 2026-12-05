@@ -16,6 +16,9 @@ import (
 
 // Spec is the definition of a provider.
 type Spec struct {
+	// Category says what the provider is about (electricity, water, internet...): the apps list the providers of their own
+	// category only. Optional; lower case letters, digits and underscores.
+	Category string `json:"category,omitempty"`
 	// AllowedHosts: the engine refuses any other host, redirects included.
 	AllowedHosts []string `json:"allowedHosts"`
 	// InsecureHosts are hosts of AllowedHosts that may be called over http:// (a provider whose certificate does not
@@ -123,9 +126,10 @@ const (
 )
 
 var (
-	keyRe  = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,31}$`)
-	idRe   = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-	hostRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$`)
+	keyRe      = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,31}$`)
+	idRe       = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	categoryRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+	hostRe     = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$`)
 )
 
 // ParseSpec decodes and validates a spec.
@@ -147,6 +151,10 @@ func ParseSpec(raw []byte) (*Spec, error) {
 
 // Validate checks the spec without calling anything.
 func (s *Spec) Validate() error {
+	s.Category = strings.TrimSpace(s.Category)
+	if s.Category != "" && !categoryRe.MatchString(s.Category) {
+		return fmt.Errorf("category: lower case letters, digits and underscores, at most 32 characters")
+	}
 	if len(s.AllowedHosts) == 0 {
 		return fmt.Errorf("allowedHosts is empty")
 	}
