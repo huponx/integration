@@ -10,6 +10,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/authn"
 	"github.com/huponx/gocommon/grpcserver"
@@ -112,6 +113,7 @@ func providerProto(p store.ProviderRow) *integrationv1.Provider {
 			out.Fields = append(out.Fields, &integrationv1.ProviderField{Key: f.Key, Label: label, Secret: f.Secret, Optional: f.Optional})
 		}
 		out.Kinds = spec.Kinds()
+		out.Category = spec.Category
 	}
 	return out
 }
@@ -443,7 +445,7 @@ func (s *Service) AdminValidateSpec(_ context.Context, req *integrationv1.AdminV
 	if err != nil {
 		return &integrationv1.AdminValidateSpecResponse{Error: err.Error()}, nil
 	}
-	resp := &integrationv1.AdminValidateSpecResponse{Ok: true, Kinds: spec.Kinds()}
+	resp := &integrationv1.AdminValidateSpecResponse{Ok: true, Kinds: spec.Kinds(), Category: spec.Category}
 	p := providerProto(store.ProviderRow{Spec: []byte(req.GetSpecJson())})
 	resp.Fields = p.Fields
 	for _, d := range spec.Datasets {
@@ -453,6 +455,24 @@ func (s *Service) AdminValidateSpec(_ context.Context, req *integrationv1.AdminV
 }
 
 // ---- consumer RPCs ----
+
+// ResetWorkspaceData is called by the workspace service as itself (the role integration_workspace_resetter), outside any
+// workspace: the workspace service has checked that the caller owns a personal workspace, and the permission
+// integration:workspace:reset is the guard. Idempotent.
+func (s *Service) ResetWorkspaceData(ctx context.Context, req *integrationv1.ResetWorkspaceDataRequest) (*integrationv1.ResetWorkspaceDataResponse, error) {
+	id := req.GetWorkspaceId()
+	if _, err := uuid.Parse(id); err != nil {
+		return nil, apperror.InvalidArgument("workspace_id must be a uuid")
+	}
+	owners, err := s.st.ResetWorkspace(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	for _, o := range owners {
+		live.Publish(ctx, s.bus, id, o, live.EntityConnections)
+	}
+	return &integrationv1.ResetWorkspaceDataResponse{}, nil
+}
 
 func (s *Service) ListChanges(ctx context.Context, req *integrationv1.ListChangesRequest) (*integrationv1.ListChangesResponse, error) {
 	c, err := s.consumer(ctx, req.GetConsumer())

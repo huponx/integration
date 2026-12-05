@@ -512,3 +512,21 @@ func TestComparisonFunctions(t *testing.T) {
 		}
 	}
 }
+
+func TestSpecCategory(t *testing.T) {
+	base := func(category string) string { return `{"category":"` + category + `",` + strings.TrimPrefix(specFor("example.com"), "{") }
+	for _, ok := range []string{"", "electricity", "water_2", " internet "} {
+		if _, err := ParseSpec([]byte(base(ok))); err != nil {
+			t.Errorf("category %q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"Electricity", "2water", "a b", "electricity-bill", "x23456789012345678901234567890123"} {
+		if _, err := ParseSpec([]byte(base(bad))); err == nil {
+			t.Errorf("category %q must be refused", bad)
+		}
+	}
+	s, _ := ParseSpec([]byte(base(" water ")))
+	if s == nil || s.Category != "water" {
+		t.Errorf("not trimmed: %+v", s)
+	}
+}
