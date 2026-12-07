@@ -1,4 +1,4 @@
-// Package provider is the engine that runs a provider spec: log in over HTTP, call the JSON endpoints, map the answers
+// Package provider is the engine that runs a provider spec: log in over HTTP, call the JSON endpoints (or read the HTML pages), map the answers
 // into the records of a kind. The spec is data an administrator edits; the engine is the only code that talks to the
 // provider, so the limits (hosts, sizes, time, counts) and the masking of secrets are enforced here, once.
 package provider
@@ -44,6 +44,22 @@ type Request struct {
 	Headers map[string]string `json:"headers,omitempty"`
 	JSON    any               `json:"json,omitempty"`
 	Form    map[string]string `json:"form,omitempty"`
+	// Response is what the provider answers: json (default) or html, a page read with CSS selectors (htmlpath.go). The
+	// cookies of the answers are kept for the next calls of the run.
+	Response string `json:"response,omitempty"`
+	// FormFrom is a CSS selector of a form of the last page read: its hidden inputs (__VIEWSTATE, a CSRF token) are sent
+	// with the request, and Form overrides them.
+	FormFrom string `json:"formFrom,omitempty"`
+}
+
+func (r Request) isHTML() bool { return r.Response == "html" }
+
+// checkPathFor reads a path the way the answer it is applied to is read.
+func checkPathFor(p string, html bool) error {
+	if html {
+		return CheckPathHTML(p)
+	}
+	return CheckPath(p)
 }
 
 // Auth is a login step: the variables it extracts (a token) are available to the steps after it.
@@ -52,6 +68,9 @@ type Auth struct {
 	Extract map[string]string `json:"extract,omitempty"`
 	// Challenge is a path that, when truthy in the answer, means the provider asks for a captcha or an OTP.
 	Challenge string `json:"challenge,omitempty"`
+	// FailIf is a path that, when it selects something (truthy in JSON, any match in a page), means the provider refused the
+	// credentials: a page that answers 200 with an error message needs it. The reason is OnFail.
+	FailIf string `json:"failIf,omitempty"`
 	// OnFail is the reason of a refusal: auth_failed (default) or action_required.
 	OnFail string `json:"onFail,omitempty"`
 	// State keeps values of the challenge answer (a captcha token, a session id) for the resume: name -> $.path.
@@ -77,6 +96,9 @@ type Dataset struct {
 	Window  *Window `json:"window,omitempty"`
 	Steps   []Step  `json:"steps"`
 	Combine string  `json:"combine,omitempty"` // "sum": records of a run with one key add up
+	// KeepFirst names payload fields (issuedOn, dueOn...) that keep the value of the first run that saw the record: for a
+	// provider that gives no date, {{to}} (the day of the run) says when the record was found and must not move later.
+	KeepFirst []string `json:"keepFirst,omitempty"`
 }
 
 // Window is the range of {{from}} and {{to}}: the first run goes back BackfillDays, later runs OverlapDays.
@@ -190,17 +212,23 @@ func (s *Spec) Validate() error {
 		if err := s.checkRequest(a.Request); err != nil {
 			return fmt.Errorf("auth[%d]: %w", i, err)
 		}
+		page := a.Request.isHTML()
 		for k, p := range a.Extract {
 			if !keyRe.MatchString(k) || strings.Contains(" "+reservedNames+" ", " "+k+" ") {
 				return fmt.Errorf("auth[%d]: extract name %q", i, k)
 			}
-			if err := CheckPath(p); err != nil {
+			if err := checkPathFor(p, page); err != nil {
 				return fmt.Errorf("auth[%d]: %w", i, err)
 			}
 		}
 		if a.Challenge != "" {
-			if err := CheckPath(a.Challenge); err != nil {
+			if err := checkPathFor(a.Challenge, page); err != nil {
 				return fmt.Errorf("auth[%d]: %w", i, err)
+			}
+		}
+		if a.FailIf != "" {
+			if err := checkPathFor(a.FailIf, page); err != nil {
+				return fmt.Errorf("auth[%d]: failIf: %w", i, err)
 			}
 		}
 		if a.OnFail != "" && a.OnFail != ReasonAuthFailed && a.OnFail != ReasonActionRequired {
@@ -210,7 +238,7 @@ func (s *Spec) Validate() error {
 			if !keyRe.MatchString(k) || strings.Contains(" "+reservedNames+" ", " "+k+" ") {
 				return fmt.Errorf("auth[%d]: state name %q", i, k)
 			}
-			if err := CheckPath(p); err != nil {
+			if err := checkPathFor(p, page); err != nil {
 				return fmt.Errorf("auth[%d]: %w", i, err)
 			}
 		}
@@ -261,7 +289,7 @@ func (s *Spec) checkResume(i int, a Auth, formKeys map[string]bool) error {
 		if !keyRe.MatchString(k) || strings.Contains(" "+reservedNames+" ", " "+k+" ") {
 			return fmt.Errorf("auth[%d] resume: extract name %q", i, k)
 		}
-		if err := CheckPath(p); err != nil {
+		if err := checkPathFor(p, r.Request.isHTML()); err != nil {
 			return fmt.Errorf("auth[%d] resume: %w", i, err)
 		}
 	}
@@ -285,6 +313,14 @@ func (s *Spec) checkDataset(d Dataset) error {
 	if d.Combine != "" && d.Combine != "sum" {
 		return fmt.Errorf("combine must be sum")
 	}
+	if len(d.KeepFirst) > 10 {
+		return fmt.Errorf("keepFirst: at most 10 fields")
+	}
+	for _, f := range d.KeepFirst {
+		if !keyRe.MatchString(f) {
+			return fmt.Errorf("keepFirst: invalid field %q", f)
+		}
+	}
 	if len(d.Steps) == 0 || len(d.Steps) > MaxSteps {
 		return fmt.Errorf("a dataset needs 1 to %d steps", MaxSteps)
 	}
@@ -293,11 +329,12 @@ func (s *Spec) checkDataset(d Dataset) error {
 		if err := s.checkRequest(st.Request); err != nil {
 			return fmt.Errorf("step %d: %w", i+1, err)
 		}
+		page := st.Request.isHTML()
 		if st.Foreach != "" {
 			if i == 0 {
 				return fmt.Errorf("step 1: foreach needs a previous step")
 			}
-			if err := CheckPath(st.Foreach); err != nil {
+			if err := checkPathFor(st.Foreach, d.Steps[i-1].Request.isHTML()); err != nil {
 				return fmt.Errorf("step %d: %w", i+1, err)
 			}
 		}
@@ -305,7 +342,7 @@ func (s *Spec) checkDataset(d Dataset) error {
 			if !keyRe.MatchString(n) || strings.Contains(" "+reservedNames+" ", " "+n+" ") {
 				return fmt.Errorf("step %d: save name %q", i+1, n)
 			}
-			if err := CheckPath(p); err != nil {
+			if err := checkPathFor(p, page); err != nil {
 				return fmt.Errorf("step %d: %w", i+1, err)
 			}
 		}
@@ -313,11 +350,11 @@ func (s *Spec) checkDataset(d Dataset) error {
 			if st.List == "" || len(st.Map) == 0 {
 				return fmt.Errorf("step %d: list and map go together", i+1)
 			}
-			if err := CheckPath(st.List); err != nil {
+			if err := checkPathFor(st.List, page); err != nil {
 				return fmt.Errorf("step %d: %w", i+1, err)
 			}
 			if st.Where != "" {
-				if err := CheckExpr(st.Where); err != nil {
+				if err := checkExprFor(st.Where, page); err != nil {
 					return fmt.Errorf("step %d: where: %w", i+1, err)
 				}
 			}
@@ -329,7 +366,7 @@ func (s *Spec) checkDataset(d Dataset) error {
 				if !allowed[f] {
 					return fmt.Errorf("step %d: %q is not a field of %s", i+1, f, d.Kind)
 				}
-				if err := CheckExpr(e); err != nil {
+				if err := checkExprFor(e, page); err != nil {
 					return fmt.Errorf("step %d: map.%s: %w", i+1, f, err)
 				}
 			}
@@ -350,19 +387,21 @@ func (s *Spec) checkDataset(d Dataset) error {
 			if _, set := st.Map["items"]; set {
 				return fmt.Errorf("step %d: items are mapped by `items`, not by map.items", i+1)
 			}
+			itemsPage := page // the lines are read in the element, or in the answer of the items request
 			if st.Items.Request != nil {
 				if err := s.checkRequest(*st.Items.Request); err != nil {
 					return fmt.Errorf("step %d: items request: %w", i+1, err)
 				}
+				itemsPage = st.Items.Request.isHTML()
 			}
-			if err := CheckPath(st.Items.List); err != nil {
+			if err := checkPathFor(st.Items.List, itemsPage); err != nil {
 				return fmt.Errorf("step %d: items: %w", i+1, err)
 			}
 			for f, e := range st.Items.Map {
 				if f != "name" && f != "unitAmountMinor" && f != "quantity" {
 					return fmt.Errorf("step %d: items.map: %q is not name, unitAmountMinor or quantity", i+1, f)
 				}
-				if err := CheckExpr(e); err != nil {
+				if err := checkExprFor(e, itemsPage); err != nil {
 					return fmt.Errorf("step %d: items.map.%s: %w", i+1, f, err)
 				}
 			}
@@ -394,11 +433,19 @@ func (s *Spec) checkRequest(r Request) error {
 	if r.Method != "" && r.Method != "GET" && r.Method != "POST" {
 		return fmt.Errorf("method must be GET or POST")
 	}
-	if r.Method != "POST" && (r.JSON != nil || len(r.Form) > 0) {
+	if r.Response != "" && r.Response != "json" && r.Response != "html" {
+		return fmt.Errorf("response must be json or html")
+	}
+	if r.Method != "POST" && (r.JSON != nil || len(r.Form) > 0 || r.FormFrom != "") {
 		return fmt.Errorf("a body needs method POST")
 	}
-	if r.JSON != nil && len(r.Form) > 0 {
+	if r.JSON != nil && (len(r.Form) > 0 || r.FormFrom != "") {
 		return fmt.Errorf("json and form are exclusive")
+	}
+	if r.FormFrom != "" {
+		if err := CheckSelector(r.FormFrom); err != nil {
+			return fmt.Errorf("formFrom: %w", err)
+		}
 	}
 	if !strings.HasPrefix(r.URL, "https://") && !strings.HasPrefix(r.URL, "http://") {
 		return fmt.Errorf("url must start with https://<allowed host>")

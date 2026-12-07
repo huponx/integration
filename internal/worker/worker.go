@@ -312,7 +312,7 @@ func (w *Worker) runConnection(ctx context.Context, specs map[string]specEntry, 
 		every, _ := ds.Interval()
 		recs := make([]store.RecordIn, len(res.Records))
 		for j, r := range res.Records {
-			recs[j] = store.RecordIn{Dataset: r.Dataset, Kind: r.Kind, ExternalKey: r.ExternalKey, Payload: r.Payload, OccurredAt: r.OccurredAt}
+			recs[j] = store.RecordIn{Dataset: r.Dataset, Kind: r.Kind, ExternalKey: r.ExternalKey, Payload: r.Payload, OccurredAt: r.OccurredAt, KeepFirst: ds.KeepFirst}
 		}
 		cursor, _ := json.Marshal(map[string]string{"to": rng.To.Format("2006-01-02")})
 		changed, err := st.CompleteDataset(ctx, conn, cl, recs, st.Now().Add(every), cursor)
