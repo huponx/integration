@@ -4,8 +4,13 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"golang.org/x/net/html"
 )
 
+// The paths of a JSON answer. (The paths of an html answer are CSS selectors: htmlpath.go; Select and First look at the
+// kind of document.)
+//
 // A deliberately small JSONPath: $ . name . * [n] [*] ['name']. Alternatives are separated by "||": the first one that
 // selects something wins, so a spec can read both {"data":[...]} and a bare [...].
 
@@ -88,6 +93,9 @@ func CheckPath(p string) error {
 
 // Select returns what the path selects in doc (empty when nothing).
 func Select(doc any, path string) ([]any, error) {
+	if n, ok := doc.(*html.Node); ok {
+		return selectHTML(n, path)
+	}
 	for _, alt := range splitAlternatives(path) {
 		steps, err := parsePath(alt)
 		if err != nil {
@@ -129,11 +137,29 @@ func Select(doc any, path string) ([]any, error) {
 	return nil, nil
 }
 
-// First returns the first selected value.
+// First returns the first selected value (the text of it, when it is an element of a page).
 func First(doc any, path string) (any, bool, error) {
 	v, err := Select(doc, path)
 	if err != nil || len(v) == 0 {
 		return nil, false, err
 	}
+	if n, ok := v[0].(*html.Node); ok {
+		return nodeText(n), true, nil
+	}
 	return v[0], true, nil
+}
+
+// Present says whether the path points at something that counts as "yes": a truthy value in JSON, any match in a page.
+func Present(doc any, path string) bool {
+	if _, ok := doc.(*html.Node); ok {
+		v, _ := Select(doc, path)
+		return len(v) > 0
+	}
+	v, ok, _ := First(doc, path)
+	return ok && truthy(v)
+}
+
+func isHTMLDoc(doc any) bool {
+	_, ok := doc.(*html.Node)
+	return ok
 }

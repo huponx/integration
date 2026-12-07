@@ -82,16 +82,16 @@ A spec is JSON:
 | `allowedHosts` | the only hosts the engine may call (exact names; every URL must start with `https://<one of them>`) |
 | `insecureHosts` | optional, hosts of `allowedHosts` that may be called over `http://` (a provider with no valid https, such as Nozza). The credentials then cross the network in the clear: use it only when the provider leaves no choice. Private addresses stay refused |
 | `fields` | the form of the user: `{key, label?, secret?, optional?}`. Secret fields are sealed. Not allowed: `from`, `to`, `cursor`, `item` |
-| `auth` | login steps: `request`, `extract` (`name → JSONPath`, kept as variables), `challenge` (a path; truthy means captcha/OTP → `action_required`), `onFail` (`auth_failed` default) |
+| `auth` | login steps: `request`, `extract` (`name → JSONPath`, kept as variables), `challenge` (a path; truthy means captcha/OTP → `action_required`), `failIf` (a path that, when it selects something, means the credentials were refused: the error message of a page that answers 200), `onFail` (`auth_failed` default) |
 | `auth[].state`, `auth[].resume` | for a login that asks for a code: `state` keeps values of the challenge answer (`name → path`, for example a session id); `resume` says how the user answers: `inputs` (1 to 3 fields to type), `request` (sent with the inputs and the state as `{{variables}}`) and `extract` (the token). Without `resume` a challenge only says to act on the provider's site |
-| `datasets` | `id`, `kind` (`invoice`, `usage`), `every` (`6h`, 15m to 720h), `window` (`backfillDays`, `overlapDays`), `combine: "sum"`, `steps` |
+| `datasets` | `id`, `kind` (`invoice`, `usage`), `every` (`6h`, 15m to 720h), `window` (`backfillDays`, `overlapDays`), `combine: "sum"`, `keepFirst` (payload fields, such as `issuedOn`, that keep the value of the first run that saw the record: for a provider with no dates, `"issuedOn": "{{to}}"` is the day it was found), `steps` |
 | step | `request`, `foreach` (JSONPath over the previous answer; `{{item.x}}`), `optional` (a failure is skipped), `save` (`name → path`), `list` + `map` (field of the kind → expression), `where` (an expression read on each element of `list`; a falsy answer drops it: `and(not($.isDeleted), gte($.date, {{from}}))`), `items` (`{request?, list, map}`: the lines of an invoice, read from each element of `list`, or from the answer of `request` when the lines are not in the list; `map` gives `name`, `unitAmountMinor` and optionally `quantity`) |
-| request | `method` (`GET`/`POST`), `url`, `headers`, `json` or `form` (POST); every string accepts `{{variable}}` |
+| request | `method` (`GET`/`POST`), `url`, `headers`, `json` or `form` (POST), `response` (`json` default, or `html`: the answer is a page), `formFrom` (POST: a CSS selector of a form of the last page read; its hidden inputs are sent, `form` overrides them); every string accepts `{{variable}}` |
 
 Variables: the form fields, what `extract`/`save` took, `from`/`to` (`YYYY-MM-DD`, from `window`) and `item`.
 JSONPath: `$`, `.name`, `['name']`, `[0]`, `[*]` (array elements), `.*` (object values), and `a || b` (first that selects something:
 `$.data[*] || $[*]` reads both a wrapped and a bare array). Expressions: `'literal'`, numbers, `$.path`, `{{variable}}`,
-`concat(...)`, `and(...)`, `or(...)`, `gte(a, b)`, `lte(a, b)` (numbers as numbers, dates `YYYY-MM-DD` as text; a missing value is never kept), `int(x)`, `date(x, layouts...)` (Go layouts; output `YYYY-MM-DD`), `pad(x, n)`, `not(x)`, `addDays(date, n)`, `addMonths(date, n)` (dates are `YYYY-MM-DD`), `lower`, `upper`, `trim`.
+`concat(...)`, `and(...)`, `or(...)`, `gte(a, b)`, `lte(a, b)` (numbers as numbers, dates `YYYY-MM-DD` as text; a missing value is never kept), `int(x)`, `date(x, layouts...)` (Go layouts; output `YYYY-MM-DD`), `pad(x, n)`, `not(x)`, `addDays(date, n)`, `addMonths(date, n)` (dates are `YYYY-MM-DD`), `lower`, `upper`, `trim`, `regex(value, pattern, group?)` (Go/RE2 pattern; the group, 1 by default, or the whole match when there is none; nothing when it does not match), `num(text)` (`1.234,56 ₫` → 1234.56, `1,234.56`, `1.234` = 1234, `12,5`; wrap it in `int()` for an amount), `eq(a, b)` (same text, trimmed, ignoring case: `eq(td:nth-child(5)::text, 'Hết nợ')` for `paid`), `if(condition, then, else)`, `endOfMonth(date)` (`YYYY-MM-DD`).
 In a template, `{{from|01-02-2006}}` formats a date variable (`from`, `to`) with a Go layout, for providers that want another format.
 
 A complete example (the fake provider of the end-to-end check; `invoice` with a token login):
@@ -163,7 +163,45 @@ Common errors in the Test panel and in a connection (`lastErrorReason`):
 | `provider_rejected` | another 4xx | the API probably changed: fix the spec |
 | `bad_response`, `response_too_large`, `limit_exceeded` | not JSON; more than 4 MiB; more than 200 calls or 5000 records or 50 `foreach` items | fix the spec |
 | `mapping_failed` | no element passed the validation of the kind (the note names the field and the rule, not the value) | fix `map` |
+| `selector_no_match` | html: a selector of `extract`, `formFrom` or `map` matched nothing (for `map`, the fields are named and no element could be mapped) | the page changed: fix the selector |
 | `spec_invalid` | the spec fails validation (the message says where) | fix the spec |
+
+**A provider that answers with pages (HTML)**: set `"response": "html"` on the requests that return a page. Everywhere a JSONPath is
+expected (`extract`, `save`, `challenge`, `failIf`, `foreach`, `list`, `map`, `where`, `items`) write a CSS selector instead:
+
+| Path | Selects |
+|---|---|
+| `tr.bill` | the elements (for `list` and `foreach`; as a value, their text) |
+| `td.amount::text` | the text of the element, whitespace collapsed |
+| `a.pdf@href` | an attribute of the element |
+| `@data-id` | an attribute of the element the path is read on (the row, in `map`) |
+| `a::text \|\| span::text` | the first alternative that selects something |
+
+`list` selects elements, and each path of `map` is read **inside** that element (`td:nth-child(2)::text` is the second cell of the row). In a
+URL or a form, `{{item.data-id}}` is an attribute of the element a `foreach` is on and `{{item.text}}` its text. A relative link is made
+absolute in the spec: `concat('https://host.example', a.pdf@href)`.
+
+The engine keeps the **cookies** of a run (per host: the cookie of one allowed host is never sent to another one), follows the
+redirect that answers a `POST` of a page with a `GET` (inside `allowedHosts`, https and public addresses, like any redirect) and
+keeps them in the sealed session, so a connection that answered a code is not asked to log in at each run. A form with state (ASP.NET
+`__VIEWSTATE`, a CSRF token) is read with one GET, then sent with `formFrom`:
+
+```json
+"auth": [
+  {"request": {"url": "https://portal.example.com/SignIn.aspx", "response": "html"}},
+  {"request": {"method": "POST", "url": "https://portal.example.com/SignIn.aspx", "response": "html",
+               "formFrom": "form#aspnetForm",
+               "form": {"txtUser": "{{username}}", "txtPass": "{{password}}", "btnLogin": "Login"}},
+   "failIf": "#lblError"}
+]
+```
+
+A page that refuses the login still answers 200: name its error message in `failIf` (otherwise the run goes on and fails later). A
+selector that matches nothing is `selector_no_match` (the page changed; see the table), except `list`, which matching nothing is a
+note in the trace (a month can have no bills). The trace keeps hosts and statuses, never a page. **Not supported**: pages built by JavaScript (they
+need a browser: a separate component, with the same `allowedHosts` and limits, if it is ever added), image captchas, PDF and CSV answers.
+The seed `huewaco` is the example (login from its sign-in page, bills from the grid of `TraCuuChiSoTieuThuNuoc.aspx`): Test it with a real
+account before enabling it. The seed never rewrites a provider that exists: to take a newer seed spec, paste it into the editor.
 
 **A login that asks for a code (OTP, captcha)**: add `state` and `resume` to the step that has `challenge`:
 

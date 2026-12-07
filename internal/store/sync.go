@@ -34,6 +34,17 @@ type RecordIn struct {
 	ExternalKey string
 	Payload     map[string]any
 	OccurredAt  time.Time
+	// KeepFirst: payload fields that keep the value of the record already stored (the dataset says which)
+	KeepFirst []string
+}
+
+// keepFirst puts the stored value back into payload for each field of keep that the stored payload has.
+func keepFirst(payload, stored map[string]any, keep []string) {
+	for _, f := range keep {
+		if v, ok := stored[f]; ok {
+			payload[f] = v
+		}
+	}
 }
 
 // Failure is the outcome of a failed run.
@@ -155,6 +166,25 @@ func (s *Store) CompleteDataset(ctx context.Context, c SyncConn, cl Claim, recs 
 	changed := 0
 	err := s.tx(ctx, func(tx pgx.Tx) error {
 		for _, r := range recs {
+			if len(r.KeepFirst) > 0 {
+				var raw []byte
+				var at time.Time
+				err := tx.QueryRow(ctx, `SELECT payload, occurred_at FROM integration_records WHERE connection_id=$1 AND dataset=$2 AND external_key=$3`,
+					c.ID, r.Dataset, r.ExternalKey).Scan(&raw, &at)
+				if err == nil {
+					var stored map[string]any
+					if json.Unmarshal(raw, &stored) == nil {
+						keepFirst(r.Payload, stored, r.KeepFirst)
+						for _, f := range r.KeepFirst {
+							if f == "issuedOn" {
+								r.OccurredAt = at // the record is about its issue date
+							}
+						}
+					}
+				} else if !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
+			}
 			p, _ := json.Marshal(r.Payload)
 			var id string
 			err := tx.QueryRow(ctx, `INSERT INTO integration_records (connection_id, workspace_id, dataset, kind, external_key, payload, payload_hash, occurred_at)
