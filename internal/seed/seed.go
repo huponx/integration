@@ -164,6 +164,89 @@ const Nozza = `{
   ]
 }`
 
+// Huewaco is the first provider that answers with pages instead of JSON: the customer site of Huewaco (water, Hue) is
+// ASP.NET WebForms. The login was written from the sign-in page (SignIn.aspx): a session cookie, the hidden fields of the
+// form (__VIEWSTATE, __VIEWSTATEGENERATOR, __EVENTVALIDATION and the DevExpress *_Raw ones, all sent back by formFrom),
+// the two inputs and the button. A refused login answers 200 with a message, so failIf reads it; an accepted one redirects.
+//
+// The bills are the table of TraCuuChiSoTieuThuNuoc.aspx (a DevExpress grid rendered on the server) that appears after a
+// postback: the customer code, a year of the list and the button "Xem chỉ số". formFrom sends the hidden fields of the page back;
+// the customer code is the username; one request is made per year of the list (it lists every year twice: the records of a run with one key replace each other).
+// The grid has one row per billing
+// month (every other month), cells Tháng, Năm, M3, Tổng tiền (in a span, "555.223") and the state, where "Hết nợ" is paid.
+// The login was written from the sign-in page, the table from the HTML of that page; a run on the real site is still to be done.
+// The table has no dates: a bill is issued at the end of its month, or the day the run first sees it when that is before the
+// end of the month, and due 10 days after (keepFirst keeps those two dates from moving at the next runs).
+// A paid bill has no payment date either (billing would date the payment the day of the import): a month that ended more
+// than 45 days ago was paid at the end of it, a recent one the day the run sees it paid.
+// The dataset monthly reads the same table as the water used (M3) of each billing month, under the one meter "huewaco":
+// the bill is every other month, so the figure is that of the bill, put on the month the row names.
+// The provider is added disabled.
+const Huewaco = `{
+  "category": "water",
+  "allowedHosts": ["huewaco.net.vn"],
+  "fields": [
+    {"key": "username", "label": "Username"},
+    {"key": "password", "label": "Password", "secret": true}
+  ],
+  "auth": [
+    {"request": {"url": "https://huewaco.net.vn/SignIn.aspx", "response": "html"}},
+    {
+      "request": {"method": "POST", "url": "https://huewaco.net.vn/SignIn.aspx", "response": "html",
+                  "formFrom": "form#aspnetForm",
+                  "form": {"ctl00$ContentPlace$txtUsername": "{{username}}", "ctl00$ContentPlace$txtPassword": "{{password}}",
+                           "ctl00$ContentPlace$btnLogin": "Login"}},
+      "failIf": "[id$=lblError], [id$=lblMessage], .error, .validation-summary-errors"
+    }
+  ],
+  "datasets": [
+    {
+      "id": "bills", "kind": "invoice", "every": "6h",
+      "keepFirst": ["issuedOn", "dueOn", "paidOn"],
+      "steps": [
+        {"request": {"url": "https://huewaco.net.vn/TraCuuChiSoTieuThuNuoc.aspx", "response": "html"}},
+        {"foreach": "#ctl00_ContentPlace_ddlNam option@value",
+         "request": {"method": "POST", "url": "https://huewaco.net.vn/TraCuuChiSoTieuThuNuoc.aspx", "response": "html",
+                     "formFrom": "form#aspnetForm",
+                     "form": {"ctl00$ContentPlace$txtCustomerCode": "{{username}}", "ctl00$ContentPlace$ddlNam": "{{item}}",
+                              "ctl00$ContentPlace$btnXem": "Xem chỉ số"}},
+         "list": "tr.dxgvDataRow",
+         "map": {
+           "externalKey": "concat('HW-', td:nth-child(2)::text, '-', pad(td:nth-child(1)::text, 2))",
+           "name": "concat('Huewaco ', pad(td:nth-child(1)::text, 2), '/', td:nth-child(2)::text)",
+           "period": "concat(td:nth-child(2)::text, '-', pad(td:nth-child(1)::text, 2))",
+           "amountMinor": "int(num(td:nth-child(4) span::text))",
+           "currency": "'VND'",
+           "issuedOn": "if(lte(endOfMonth(concat(td:nth-child(2)::text, '-', pad(td:nth-child(1)::text, 2), '-01')), {{to}}), endOfMonth(concat(td:nth-child(2)::text, '-', pad(td:nth-child(1)::text, 2), '-01')), {{to}})",
+           "dueOn": "addDays(if(lte(endOfMonth(concat(td:nth-child(2)::text, '-', pad(td:nth-child(1)::text, 2), '-01')), {{to}}), endOfMonth(concat(td:nth-child(2)::text, '-', pad(td:nth-child(1)::text, 2), '-01')), {{to}}), 10)",
+           "paid": "eq(td:nth-child(5)::text, 'Hết nợ')",
+           "paidOn": "if(eq(td:nth-child(5)::text, 'Hết nợ'), if(lte(addDays(endOfMonth(concat(td:nth-child(2)::text, '-', pad(td:nth-child(1)::text, 2), '-01')), 45), {{to}}), endOfMonth(concat(td:nth-child(2)::text, '-', pad(td:nth-child(1)::text, 2), '-01')), {{to}}), '')"
+         }}
+      ]
+    },
+    {
+      "id": "monthly", "kind": "usage", "every": "24h",
+      "steps": [
+        {"request": {"url": "https://huewaco.net.vn/TraCuuChiSoTieuThuNuoc.aspx", "response": "html"}},
+        {"foreach": "#ctl00_ContentPlace_ddlNam option@value",
+         "request": {"method": "POST", "url": "https://huewaco.net.vn/TraCuuChiSoTieuThuNuoc.aspx", "response": "html",
+                     "formFrom": "form#aspnetForm",
+                     "form": {"ctl00$ContentPlace$txtCustomerCode": "{{username}}", "ctl00$ContentPlace$ddlNam": "{{item}}",
+                              "ctl00$ContentPlace$btnXem": "Xem chỉ số"}},
+         "list": "tr.dxgvDataRow",
+         "map": {
+           "meterId": "'huewaco'",
+           "granularity": "'month'",
+           "periodStart": "concat(td:nth-child(2)::text, '-', pad(td:nth-child(1)::text, 2), '-01')",
+           "quantity": "num(td:nth-child(3)::text)",
+           "costMinor": "int(num(td:nth-child(4) span::text))",
+           "unit": "'m3'"
+         }}
+      ]
+    }
+  ]
+}`
+
 // Run adds the missing providers.
 func Run(ctx context.Context, st *store.Store) error {
 	var spec any
@@ -177,12 +260,19 @@ func Run(ctx context.Context, st *store.Store) error {
 	if err := json.Unmarshal([]byte(Nozza), &nz); err != nil {
 		return err
 	}
-	return st.SeedProvider(ctx, "nozza", "Nozza", nz)
+	if err := st.SeedProvider(ctx, "nozza", "Nozza", nz); err != nil {
+		return err
+	}
+	var hw any
+	if err := json.Unmarshal([]byte(Huewaco), &hw); err != nil {
+		return err
+	}
+	return st.SeedProvider(ctx, "huewaco", "Huewaco (water)", hw)
 }
 
 // Validate is used by the tests: the seeded specs must pass the engine's validation.
 func Validate() error {
-	for _, raw := range []string{EVNCPC, Nozza} {
+	for _, raw := range []string{EVNCPC, Nozza, Huewaco} {
 		if _, err := provider.ParseSpec([]byte(raw)); err != nil {
 			return err
 		}

@@ -9,11 +9,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/huponx/gocommon/netsafe"
 	"github.com/huponx/integration/internal/kinds"
+	"golang.org/x/net/html"
 )
 
 // The reasons of a failed run. The first two are the provider saying no; they stop the sync until the user acts.
@@ -30,8 +32,10 @@ const (
 	ReasonTooLarge       = "response_too_large"
 	ReasonBadResponse    = "bad_response"
 	ReasonMapping        = "mapping_failed"
-	ReasonLimit          = "limit_exceeded"
-	ReasonSpec           = "spec_invalid"
+	// ReasonSelector: a CSS selector of an html spec matched nothing (the page changed): an administrator fixes the spec
+	ReasonSelector = "selector_no_match"
+	ReasonLimit    = "limit_exceeded"
+	ReasonSpec     = "spec_invalid"
 )
 
 // Error is a failed run: a stable reason and a message that never holds a secret.
@@ -110,13 +114,27 @@ type Session struct {
 	calls   int
 	// extracted is what the login took from its answers (the token): the part of Vars that is the session of the account.
 	extracted map[string]string
+	// jar holds the cookies of the answers; lastPage is the last html page read (the form of formFrom comes from it).
+	jar      *cookieJar
+	lastPage *html.Node
 }
 
-// Exported is the session of the account: what the login extracted, as text (to be kept sealed and restored later).
+func (s *Session) cookies() *cookieJar {
+	if s.jar == nil {
+		s.jar = &cookieJar{}
+	}
+	return s.jar
+}
+
+// Exported is the session of the account: what the login extracted and the cookies, as text (to be kept sealed and
+// restored later).
 func (s *Session) Exported() map[string]string {
-	out := make(map[string]string, len(s.extracted))
+	out := make(map[string]string, len(s.extracted)+1)
 	for k, v := range s.extracted {
 		out[k] = v
+	}
+	if !s.jar.empty() {
+		out[cookiesKey] = s.jar.encode()
 	}
 	return out
 }
@@ -124,6 +142,14 @@ func (s *Session) Exported() map[string]string {
 // Restore puts back a session that was exported: the steps that need the token can run without logging in again.
 func (s *Session) Restore(vars map[string]string) {
 	for k, v := range vars {
+		if k == cookiesKey {
+			j, values := decodeJar(v)
+			s.jar = j
+			for _, c := range values {
+				s.addSecret(c)
+			}
+			continue
+		}
 		s.Vars[k] = v
 		s.addSecret(v)
 		if s.extracted == nil {
@@ -214,8 +240,15 @@ func (e *Engine) authFrom(ctx context.Context, spec *Spec, s *Session, from int)
 			}
 			return err
 		}
+		if a.FailIf != "" && Present(doc, a.FailIf) {
+			reason := a.OnFail
+			if reason == "" {
+				reason = ReasonAuthFailed
+			}
+			return fail(reason, "the provider refused the login")
+		}
 		if a.Challenge != "" {
-			if v, ok, _ := First(doc, a.Challenge); ok && truthy(v) {
+			if Present(doc, a.Challenge) {
 				ce := fail(ReasonActionRequired, "the provider asks for a captcha or a code")
 				if a.Resume != nil {
 					ch := &Challenge{Step: i, State: map[string]string{}, Inputs: a.Resume.Inputs}
@@ -236,6 +269,9 @@ func (e *Engine) authFrom(ctx context.Context, spec *Spec, s *Session, from int)
 				return fail(ReasonSpec, "%v", err)
 			}
 			if !ok || v == nil {
+				if isHTMLDoc(doc) {
+					return fail(ReasonSelector, "the login page has no %s: the selector matched nothing", name)
+				}
 				return fail(ReasonAuthFailed, "the login answer has no %s", name)
 			}
 			s.take(name, v)
@@ -278,6 +314,9 @@ func (e *Engine) Resume(ctx context.Context, spec *Spec, s *Session, step int, s
 			return fail(ReasonSpec, "%v", err)
 		}
 		if !ok || v == nil {
+			if isHTMLDoc(doc) {
+				return fail(ReasonSelector, "the page has no %s: the selector matched nothing", name)
+			}
 			return fail(ReasonChallengeFailed, "the answer has no %s", name)
 		}
 		s.take(name, v)
@@ -334,6 +373,7 @@ func (e *Engine) RunDataset(ctx context.Context, spec *Spec, d Dataset, s *Sessi
 	vars["from"] = rng.From.Format("2006-01-02")
 	vars["to"] = rng.To.Format("2006-01-02")
 	res := &RunResult{}
+	unmatched := map[string]int{} // field of an html map -> elements where its selector matched nothing
 	index := map[string]int{}
 	var prev any
 	for si, st := range d.Steps {
@@ -382,6 +422,10 @@ func (e *Engine) RunDataset(ctx context.Context, spec *Spec, d Dataset, s *Sessi
 			if err != nil {
 				return nil, fail(ReasonSpec, "%v", err)
 			}
+			if len(elems) == 0 && isHTMLDoc(doc) {
+				// a month without bills or a page that changed: the run cannot tell, the trace says it
+				s.Trace = append(s.Trace, TraceStep{Step: label, Note: "list: the selector matched nothing"})
+			}
 			for _, el := range elems {
 				if len(res.Records) >= e.Limits.MaxRecords {
 					return nil, fail(ReasonLimit, "more than %d records in one run", e.Limits.MaxRecords)
@@ -403,7 +447,10 @@ func (e *Engine) RunDataset(ctx context.Context, spec *Spec, d Dataset, s *Sessi
 				mapped := map[string]any{}
 				var merr error
 				for field, expr := range st.Map {
-					v, err := EvalExpr(expr, el, u.vars)
+					v, missed, err := evalExprMissed(expr, el, u.vars)
+					if missed {
+						unmatched[field]++
+					}
 					if err != nil {
 						merr = fmt.Errorf("%s: %w", field, err)
 						break
@@ -442,6 +489,14 @@ func (e *Engine) RunDataset(ctx context.Context, spec *Spec, d Dataset, s *Sessi
 		prev = last
 	}
 	if len(res.Records) == 0 && res.Skipped > 0 {
+		if len(unmatched) > 0 {
+			names := make([]string, 0, len(unmatched))
+			for f := range unmatched {
+				names = append(names, f)
+			}
+			sort.Strings(names)
+			return nil, fail(ReasonSelector, "the selector of %s matched nothing (%d elements skipped: %s)", strings.Join(names, ", "), res.Skipped, res.Note)
+		}
 		return nil, fail(ReasonMapping, "none of the %d elements could be mapped (%s)", res.Skipped, res.Note)
 	}
 	return res, nil
@@ -469,8 +524,8 @@ func (e *Engine) do(ctx context.Context, spec *Spec, s *Session, r Request, labe
 	return e.doWith(ctx, spec, s, r, label, s.Vars)
 }
 
-// doWith makes one call: render, check the host, send, follow the redirects inside the allowed hosts, read at most
-// MaxBody, decode the JSON.
+// doWith makes one call: render, check the host, send (with the cookies of the session), follow the redirects inside
+// the allowed hosts, read at most MaxBody, decode the JSON or parse the page.
 func (e *Engine) doWith(ctx context.Context, spec *Spec, s *Session, r Request, label string, vars map[string]any) (any, int, error) {
 	if s.calls++; s.calls > e.Limits.MaxRequests {
 		return nil, 0, fail(ReasonLimit, "more than %d calls in one run", e.Limits.MaxRequests)
@@ -484,7 +539,11 @@ func (e *Engine) doWith(ctx context.Context, spec *Spec, s *Session, r Request, 
 		return nil, 0, fail(ReasonSpec, "%s: %v", label, err)
 	}
 	var body []byte
+	page := r.isHTML()
 	headers := http.Header{"Accept": {"application/json"}, "User-Agent": {"huponx-integration"}}
+	if page {
+		headers.Set("Accept", "text/html,application/xhtml+xml")
+	}
 	switch {
 	case r.JSON != nil:
 		v, err := renderJSON(r.JSON, vars)
@@ -493,8 +552,17 @@ func (e *Engine) doWith(ctx context.Context, spec *Spec, s *Session, r Request, 
 		}
 		body, _ = json.Marshal(v)
 		headers.Set("Content-Type", "application/json")
-	case len(r.Form) > 0:
+	case len(r.Form) > 0 || r.FormFrom != "":
 		f := url.Values{}
+		if r.FormFrom != "" {
+			hidden, err := hiddenInputs(s.lastPage, r.FormFrom)
+			if err != nil {
+				return nil, 0, fail(ReasonSelector, "%s: %v", label, err)
+			}
+			for k, v := range hidden {
+				f.Set(k, v)
+			}
+		}
 		for k, v := range r.Form {
 			out, err := renderString(v, vars, nil)
 			if err != nil {
@@ -533,6 +601,12 @@ func (e *Engine) doWith(ctx context.Context, spec *Spec, s *Session, r Request, 
 			return nil, 0, fail(ReasonSpec, "%s: bad request", label)
 		}
 		req.Header = headers.Clone()
+		if c := s.cookies().header(u.Host, u.Scheme == "https"); c != "" {
+			if have := req.Header.Get("Cookie"); have != "" {
+				c = have + "; " + c
+			}
+			req.Header.Set("Cookie", c)
+		}
 		start := time.Now()
 		resp, err := e.HTTP.Do(req)
 		ts := TraceStep{Step: label, Host: u.Host, Method: method, DurationMS: time.Since(start).Milliseconds()}
@@ -545,13 +619,22 @@ func (e *Engine) doWith(ctx context.Context, spec *Spec, s *Session, r Request, 
 			return nil, 0, fail(ReasonUnavailable, "%s: %s", label, s.Mask(netsafe.Scrub(err).Error()))
 		}
 		ts.Status = resp.StatusCode
+		for _, c := range s.cookies().store(u.Host, resp.Cookies(), e.Now()) {
+			s.addSecret(c)
+		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
 			loc := resp.Header.Get("Location")
 			resp.Body.Close()
 			ts.Note = "redirect"
 			s.Trace = append(s.Trace, ts)
-			if method != "GET" || hop >= e.Limits.MaxRedirect {
+			// a form of a page is answered by a redirect to the next page: that one is read with a GET
+			toGet := page && method == "POST" && (resp.StatusCode == 301 || resp.StatusCode == 302 || resp.StatusCode == 303)
+			if (method != "GET" && !toGet) || hop >= e.Limits.MaxRedirect {
 				return nil, resp.StatusCode, fail(ReasonRejected, "%s: redirect not followed", label)
+			}
+			if toGet {
+				method, body = "GET", nil
+				headers.Del("Content-Type")
 			}
 			next, err := u.Parse(loc)
 			if err != nil {
@@ -579,6 +662,14 @@ func (e *Engine) doWith(ctx context.Context, spec *Spec, s *Session, r Request, 
 			return nil, resp.StatusCode, fail(ReasonUnavailable, "%s: HTTP %d", label, resp.StatusCode)
 		case resp.StatusCode >= 400:
 			return nil, resp.StatusCode, fail(ReasonRejected, "%s: HTTP %d", label, resp.StatusCode)
+		}
+		if page {
+			doc, err := parseHTML(data, resp.Header.Get("Content-Type"))
+			if err != nil {
+				return nil, resp.StatusCode, fail(ReasonBadResponse, "%s: the answer is not a page", label)
+			}
+			s.lastPage = doc
+			return doc, resp.StatusCode, nil
 		}
 		if len(bytes.TrimSpace(data)) == 0 {
 			return nil, resp.StatusCode, nil

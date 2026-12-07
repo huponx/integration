@@ -141,7 +141,7 @@ Commands use the [GitHub CLI](https://cli.github.com) (`gh auth login` first, wi
 
 10. **Environments**: `dev` and `staging` are `enabled: false` in `.github/config/ci.yaml`; remove that line once their ArgoCD and `applications/<env>` exist. For production add `reviewers` and keep `automerge` off.
 
-11. **Providers**: EVN and Nozza are added disabled at the first start; test each with a real login in the admin app (Integrations: Spec, Test, Activate) and enable it. See [docs/SETUP.md](docs/SETUP.md).
+11. **Providers**: EVN, Nozza and Huewaco (HTML pages) are added disabled at the first start; test each with a real login in the admin app (Integrations: Spec, Test, Activate) and enable it. See [docs/SETUP.md](docs/SETUP.md).
 
 12. **Verify**:
 

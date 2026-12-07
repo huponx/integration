@@ -22,3 +22,17 @@ func TestBackoffGrowsAndCaps(t *testing.T) {
 		t.Fatalf("cap: %v", d)
 	}
 }
+
+func TestKeepFirstKeepsTheStoredValues(t *testing.T) {
+	payload := map[string]any{"issuedOn": "2026-12-09", "dueOn": "2026-12-19", "amountMinor": int64(5)}
+	keepFirst(payload, map[string]any{"issuedOn": "2026-11-02", "dueOn": "2026-11-12", "amountMinor": int64(4)}, []string{"issuedOn", "dueOn"})
+	if payload["issuedOn"] != "2026-11-02" || payload["dueOn"] != "2026-11-12" || payload["amountMinor"] != int64(5) {
+		t.Fatalf("%v", payload)
+	}
+	// nothing stored yet: the new values stand
+	fresh := map[string]any{"issuedOn": "2026-12-09"}
+	keepFirst(fresh, map[string]any{}, []string{"issuedOn"})
+	if fresh["issuedOn"] != "2026-12-09" {
+		t.Fatalf("%v", fresh)
+	}
+}

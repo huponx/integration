@@ -5,13 +5,18 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/net/html"
 )
 
 // Expressions (the values of `map`): 'literal', 123, $.json.path (of the current element), {{variable}} templates and the
-// functions concat, int, date, pad, lower, upper, trim. No scripts: this is all there is.
+// functions concat, int, date, pad, lower, upper, trim, regex, num. No scripts: this is all there is.
+// On an html answer the path of an expression is a CSS selector (td.amount::text, a@href), see htmlpath.go.
 
 type node interface{}
 
@@ -23,12 +28,17 @@ type callNode struct {
 	args []node
 }
 
-var funcs = map[string]bool{"not": true, "and": true, "or": true, "gte": true, "lte": true, "addDays": true, "addMonths": true, "concat": true, "int": true, "date": true, "pad": true, "lower": true, "upper": true, "trim": true}
+var funcs = map[string]bool{"not": true, "and": true, "or": true, "gte": true, "lte": true, "addDays": true, "addMonths": true, "concat": true, "int": true, "date": true, "pad": true, "lower": true, "upper": true, "trim": true, "regex": true, "num": true, "eq": true, "if": true, "endOfMonth": true}
 
-// Check reports an expression that cannot be parsed or uses an unknown function.
-func CheckExpr(e string) error { _, err := parseExpr(e); return err }
+// CheckExpr reports an expression over a JSON answer that cannot be parsed or uses an unknown function.
+func CheckExpr(e string) error { _, err := parseExpr(e, false); return err }
 
-func parseExpr(e string) (node, error) {
+// CheckExprHTML is CheckExpr for an expression over an html answer: its paths are CSS selectors.
+func CheckExprHTML(e string) error { _, err := parseExpr(e, true); return err }
+
+func checkExprFor(e string, html bool) error { _, err := parseExpr(e, html); return err }
+
+func parseExpr(e string, htmlMode bool) (node, error) {
 	e = strings.TrimSpace(e)
 	if e == "" {
 		return nil, fmt.Errorf("empty expression")
@@ -40,6 +50,9 @@ func parseExpr(e string) (node, error) {
 		}
 		return litNode{strings.ReplaceAll(e[1:len(e)-1], `\'`, "'")}, nil
 	case e[0] == '$':
+		if htmlMode {
+			return nil, fmt.Errorf("%q: the answer is html, write a CSS selector (td.amount::text, a@href)", e)
+		}
 		if err := CheckPath(e); err != nil {
 			return nil, err
 		}
@@ -55,24 +68,146 @@ func parseExpr(e string) (node, error) {
 	}
 	if i := strings.IndexByte(e, '('); i > 0 && e[len(e)-1] == ')' {
 		name := strings.TrimSpace(e[:i])
-		if !funcs[name] {
-			return nil, fmt.Errorf("unknown function %q", name)
-		}
-		parts, err := splitArgs(e[i+1 : len(e)-1])
-		if err != nil {
-			return nil, err
-		}
-		c := callNode{name: name}
-		for _, p := range parts {
-			n, err := parseExpr(p)
+		if funcs[name] {
+			parts, err := splitArgs(e[i+1 : len(e)-1])
 			if err != nil {
 				return nil, err
 			}
-			c.args = append(c.args, n)
+			c := callNode{name: name}
+			for _, p := range parts {
+				n, err := parseExpr(p, htmlMode)
+				if err != nil {
+					return nil, err
+				}
+				c.args = append(c.args, n)
+			}
+			if err := checkCall(c); err != nil {
+				return nil, err
+			}
+			return c, nil
 		}
-		return c, nil
+		if !htmlMode {
+			return nil, fmt.Errorf("unknown function %q", name)
+		}
+		// on a page, td:nth-child(2) is a selector, not a call
+	}
+	if htmlMode {
+		if err := CheckPathHTML(e); err != nil {
+			return nil, err
+		}
+		return pathNode{e}, nil
 	}
 	return nil, fmt.Errorf("cannot read expression %q", e)
+}
+
+// checkCall rejects at validation what would fail on every element: a wrong count of arguments, a pattern that is not a
+// regular expression.
+func checkCall(c callNode) error {
+	switch c.name {
+	case "regex":
+		if len(c.args) < 2 || len(c.args) > 3 {
+			return fmt.Errorf("regex(value, pattern, group)")
+		}
+		if l, ok := c.args[1].(litNode); ok {
+			if _, err := compileRegex(toString(l.v)); err != nil {
+				return err
+			}
+		}
+	case "num":
+		if len(c.args) != 1 {
+			return fmt.Errorf("num takes one argument")
+		}
+	case "eq":
+		if len(c.args) != 2 {
+			return fmt.Errorf("eq(a, b)")
+		}
+	case "if":
+		if len(c.args) != 3 {
+			return fmt.Errorf("if(condition, then, else)")
+		}
+	case "endOfMonth":
+		if len(c.args) != 1 {
+			return fmt.Errorf("endOfMonth(date)")
+		}
+	}
+	return nil
+}
+
+const maxPattern = 200
+
+var regexCache sync.Map // string -> *regexp.Regexp
+
+// compileRegex compiles an RE2 pattern (it runs in time linear in the text, so a pattern of the spec cannot hang a run).
+func compileRegex(p string) (*regexp.Regexp, error) {
+	if v, ok := regexCache.Load(p); ok {
+		return v.(*regexp.Regexp), nil
+	}
+	if len(p) > maxPattern {
+		return nil, fmt.Errorf("regex: the pattern is longer than %d characters", maxPattern)
+	}
+	re, err := regexp.Compile(p)
+	if err != nil {
+		return nil, fmt.Errorf("regex: %v", err)
+	}
+	regexCache.Store(p, re)
+	return re, nil
+}
+
+// parseNumber reads "1.234,56 ₫", "1,234.56", "1.234" (thousands) and "12,5" (decimal) alike: the last separator of a
+// number that has both is the decimal one; a single one followed by three digits is a thousands separator.
+func parseNumber(s string) (float64, error) {
+	var sb strings.Builder
+	neg := false
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9' || r == '.' || r == ',':
+			sb.WriteRune(r)
+		case r == '-' || r == '−' || r == '(':
+			if sb.Len() == 0 {
+				neg = true
+			}
+		}
+	}
+	t := sb.String()
+	if strings.Trim(t, ".,") == "" {
+		return 0, fmt.Errorf("num: no number in the text")
+	}
+	t = strings.Trim(t, ".,")
+	dot, comma := strings.LastIndex(t, "."), strings.LastIndex(t, ",")
+	dec := byte(0)
+	switch {
+	case dot >= 0 && comma >= 0:
+		dec = '.'
+		if comma > dot {
+			dec = ','
+		}
+	case dot >= 0 || comma >= 0:
+		sep, at := byte('.'), dot
+		if comma >= 0 {
+			sep, at = ',', comma
+		}
+		if strings.Count(t, string(sep)) == 1 && (len(t)-at-1 != 3 || t[:at] == "0") {
+			dec = sep
+		}
+	}
+	var out strings.Builder
+	for i := 0; i < len(t); i++ {
+		switch {
+		case t[i] == dec:
+			out.WriteByte('.')
+		case t[i] == '.' || t[i] == ',':
+		default:
+			out.WriteByte(t[i])
+		}
+	}
+	f, err := strconv.ParseFloat(out.String(), 64)
+	if err != nil {
+		return 0, fmt.Errorf("num: not a number")
+	}
+	if neg {
+		f = -f
+	}
+	return f, nil
 }
 
 func splitArgs(s string) ([]string, error) {
@@ -112,15 +247,26 @@ func splitArgs(s string) ([]string, error) {
 type env struct {
 	doc  any
 	vars map[string]any
+	// missed is set when a selector of a page matched nothing (may be nil)
+	missed *bool
 }
 
 // EvalExpr evaluates an expression against an element and variables.
 func EvalExpr(e string, doc any, vars map[string]any) (any, error) {
-	n, err := parseExpr(e)
+	v, _, err := evalExprMissed(e, doc, vars)
+	return v, err
+}
+
+// evalExprMissed is EvalExpr that also says whether a selector matched nothing in the page: the cause of an empty value
+// the engine reports as selector_no_match.
+func evalExprMissed(e string, doc any, vars map[string]any) (any, bool, error) {
+	n, err := parseExpr(e, isHTMLDoc(doc))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return eval(n, env{doc: doc, vars: vars})
+	missed := false
+	v, err := eval(n, env{doc: doc, vars: vars, missed: &missed})
+	return v, missed, err
 }
 
 func eval(n node, en env) (any, error) {
@@ -128,7 +274,10 @@ func eval(n node, en env) (any, error) {
 	case litNode:
 		return t.v, nil
 	case pathNode:
-		v, _, err := First(en.doc, t.p)
+		v, ok, err := First(en.doc, t.p)
+		if !ok && en.missed != nil && isHTMLDoc(en.doc) {
+			*en.missed = true
+		}
 		return v, err
 	case tmplNode:
 		return renderValue(t.s, en.vars)
@@ -163,6 +312,70 @@ func call(name string, args []any, nodes []node) (any, error) {
 			return nil, fmt.Errorf("int: not a number")
 		}
 		return int64(math.Round(f)), nil
+	case "regex":
+		if len(args) < 2 || len(args) > 3 {
+			return nil, fmt.Errorf("regex(value, pattern, group)")
+		}
+		if args[0] == nil {
+			return nil, nil
+		}
+		re, err := compileRegex(toString(args[1]))
+		if err != nil {
+			return nil, err
+		}
+		g := 1
+		if re.NumSubexp() == 0 {
+			g = 0
+		}
+		if len(args) == 3 {
+			f, err := toFloat(args[2])
+			if err != nil || f < 0 {
+				return nil, fmt.Errorf("regex: group is not a number")
+			}
+			g = int(f)
+		}
+		m := re.FindStringSubmatch(toString(args[0]))
+		if m == nil {
+			return nil, nil
+		}
+		if g >= len(m) {
+			return nil, fmt.Errorf("regex: the pattern has no group %d", g)
+		}
+		return m[g], nil
+	case "if":
+		if len(args) != 3 {
+			return nil, fmt.Errorf("if(condition, then, else)")
+		}
+		if truthy(args[0]) {
+			return args[1], nil
+		}
+		return args[2], nil
+	case "endOfMonth":
+		if len(args) != 1 {
+			return nil, fmt.Errorf("endOfMonth(date)")
+		}
+		t, err := time.Parse("2006-01-02", strings.TrimSpace(toString(args[0])))
+		if err != nil {
+			return nil, fmt.Errorf("endOfMonth: the date must be YYYY-MM-DD")
+		}
+		return time.Date(t.Year(), t.Month()+1, 0, 0, 0, 0, 0, time.UTC).Format("2006-01-02"), nil
+	case "eq":
+		if len(args) != 2 {
+			return nil, fmt.Errorf("eq(a, b)")
+		}
+		// text, trimmed, ignoring case: "Hết nợ" is eq to ' hết nợ '
+		return strings.EqualFold(strings.TrimSpace(toString(args[0])), strings.TrimSpace(toString(args[1]))), nil
+	case "num":
+		if len(args) != 1 {
+			return nil, fmt.Errorf("num takes one argument")
+		}
+		if args[0] == nil {
+			return nil, nil
+		}
+		if _, isText := args[0].(string); !isText {
+			return toFloat(args[0])
+		}
+		return parseNumber(toString(args[0]))
 	case "pad":
 		if len(args) != 2 {
 			return nil, fmt.Errorf("pad(value, width)")
@@ -306,6 +519,8 @@ func toString(v any) string {
 		return strconv.FormatInt(t, 10)
 	case bool:
 		return strconv.FormatBool(t)
+	case *html.Node:
+		return nodeText(t)
 	}
 	b, _ := json.Marshal(v)
 	return string(b)
@@ -360,7 +575,15 @@ func lookup(vars map[string]any, name string) (any, error) {
 		return t.Format(strings.TrimSpace(layout)), nil
 	}
 	var cur any = vars
-	for _, part := range strings.Split(name, ".") {
+	parts := strings.Split(name, ".")
+	for i, part := range parts {
+		if n, ok := cur.(*html.Node); ok {
+			// {{item.href}}: an attribute of the element (or {{item.text}})
+			if v, ok := itemVar(n, strings.Join(parts[i:], ".")); ok {
+				return v, nil
+			}
+			return nil, fmt.Errorf("variable %q is not set", name)
+		}
 		m, ok := cur.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("variable %q is not set", name)
@@ -372,6 +595,9 @@ func lookup(vars map[string]any, name string) (any, error) {
 	}
 	if cur == nil {
 		return nil, fmt.Errorf("variable %q is not set", name)
+	}
+	if n, ok := cur.(*html.Node); ok {
+		return nodeText(n), nil
 	}
 	return cur, nil
 }
