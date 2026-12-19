@@ -5,8 +5,8 @@ go 1.26.10
 require (
 	github.com/andybalholm/cascadia v1.3.5
 	github.com/google/uuid v1.6.0
-	github.com/huponx/gocommon v0.14.0
-	github.com/huponx/protogen/go v0.6.3
+	github.com/huponx/gocommon v0.14.1
+	github.com/huponx/protogen/go v0.6.4
 	github.com/jackc/pgx/v5 v5.13.0
 	go.uber.org/zap v1.28.0
 	golang.org/x/net v0.65.0
@@ -22,7 +22,7 @@ require (
 	github.com/caarlos0/env/v11 v11.4.2 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cloudwego/base64x v0.1.7 // indirect
-	github.com/gabriel-vasile/mimetype v1.4.16 // indirect
+	github.com/gabriel-vasile/mimetype v1.4.17 // indirect
 	github.com/gin-contrib/sse v1.2.1 // indirect
 	github.com/gin-gonic/gin v1.12.0 // indirect
 	github.com/go-playground/locales v0.14.2 // indirect
