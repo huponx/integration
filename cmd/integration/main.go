@@ -24,6 +24,7 @@ import (
 	"github.com/huponx/gocommon/tokenexchange"
 	"github.com/huponx/gocommon/workspaceclient"
 	"github.com/huponx/integration/internal/appconfig"
+	"github.com/huponx/integration/internal/metrics"
 	"github.com/huponx/integration/internal/notify"
 	"github.com/huponx/integration/internal/provider"
 	"github.com/huponx/integration/internal/seed"
@@ -65,6 +66,8 @@ func main() {
 		log.Fatal("postgres", zap.Error(err))
 	}
 	defer st.Close()
+	// the state of the connections (beside the RPC and job metrics): the rules of mm-monitoring read them
+	reg.MustRegister(metrics.NewCollector(st, 30*time.Second))
 	var names []string
 	for _, c := range consumers {
 		names = append(names, c)
@@ -201,6 +204,7 @@ func main() {
 		if notifier != nil { // a nil *Notifier inside the interface would not be nil
 			deps.Notifier = notifier
 		}
+		deps.Syncs = metrics.NewSyncs(reg)
 		worker.Start(ctx, deps)
 	} else {
 		log.Warn("INTEGRATION_WORKER_ENABLED is false: nothing is synced by this replica")

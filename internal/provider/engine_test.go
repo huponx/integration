@@ -514,7 +514,9 @@ func TestComparisonFunctions(t *testing.T) {
 }
 
 func TestSpecCategory(t *testing.T) {
-	base := func(category string) string { return `{"category":"` + category + `",` + strings.TrimPrefix(specFor("example.com"), "{") }
+	base := func(category string) string {
+		return `{"category":"` + category + `",` + strings.TrimPrefix(specFor("example.com"), "{")
+	}
 	for _, ok := range []string{"", "electricity", "water_2", " internet "} {
 		if _, err := ParseSpec([]byte(base(ok))); err != nil {
 			t.Errorf("category %q: %v", ok, err)
