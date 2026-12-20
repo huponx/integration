@@ -161,3 +161,7 @@ make run     # go run ./cmd/integration (reads the environment)
 
 The repository root `make up` starts it with the rest (`WITH_INTEGRATION=0` skips it).
 EVN (`evn`, EVN CPC) and Nozza (`nozza`, NiceOffice; http only, named in `insecureHosts`) are added disabled at start: test each with a real login in the admin app, then enable it (SETUP.md).
+
+## Metrics
+
+`/metrics` (`METRICS_ADDR`) has the RPC metrics and the background job metrics of gocommon (`worker_job_*`, label `task`: sync, purge, purge_users, orphan_sweep) and integration's own (`internal/metrics`): `integration_connections{provider,status}`, `integration_connections_failing{provider}`, `integration_sync_lag_seconds{provider}` (how long a due sync has waited past its time), `integration_oldest_ok_age_seconds{provider}`, `integration_dependency_up` (read from the database on a scrape, kept 30 s: take the `max`), and from the worker `integration_syncs_total{provider,result}` (`ok`, or the reason of a failure), `integration_sync_duration_seconds{provider}` and `integration_records_changed_total`. Rules and dashboard: `mm-monitoring` (`rules/integration.yaml`, `dashboards/integration.json`).

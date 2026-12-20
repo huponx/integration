@@ -15,6 +15,7 @@ import (
 	"github.com/huponx/gocommon/worker"
 	"github.com/huponx/gocommon/workspaceclient"
 	"github.com/huponx/integration/internal/live"
+	"github.com/huponx/integration/internal/metrics"
 	"github.com/huponx/integration/internal/provider"
 	"github.com/huponx/integration/internal/store"
 	"github.com/jackc/pgx/v5"
@@ -58,6 +59,8 @@ type Deps struct {
 	Purger identityclient.Purger
 	// Directory is the workspace service as seen by the orphan sweep (nil: the sweep does not run).
 	Directory workspaceclient.Directory
+	// Syncs counts the syncs by provider and result (nil: not counted).
+	Syncs *metrics.Syncs
 }
 
 // Worker runs the loops.
@@ -91,13 +94,13 @@ func New(d Deps) *Worker {
 // Start runs the loops until ctx is done (each in its own goroutine).
 func Start(ctx context.Context, d Deps) *Worker {
 	w := New(d)
-	go worker.Every(ctx, w.d.Config.SyncEvery, w.Tick, worker.RunImmediately(), worker.EveryLogger(w.d.Log))
-	go worker.Every(ctx, time.Hour, w.purge, worker.EveryLogger(w.d.Log))
+	go worker.Every(ctx, w.d.Config.SyncEvery, w.Tick, worker.RunImmediately(), worker.EveryLogger(w.d.Log), worker.EveryName("sync"))
+	go worker.Every(ctx, time.Hour, w.purge, worker.EveryLogger(w.d.Log), worker.EveryName("purge"))
 	if w.d.Purger != nil {
-		go worker.Every(ctx, 10*time.Minute, w.PurgeDeletedUsers, worker.RunImmediately(), worker.EveryLogger(w.d.Log))
+		go worker.Every(ctx, 10*time.Minute, w.PurgeDeletedUsers, worker.RunImmediately(), worker.EveryLogger(w.d.Log), worker.EveryName("purge_users"))
 	}
 	if w.d.Directory != nil && w.d.Config.OrphanSweepEvery > 0 {
-		go worker.Every(ctx, w.d.Config.OrphanSweepEvery, w.SweepOrphans, worker.EveryLogger(w.d.Log))
+		go worker.Every(ctx, w.d.Config.OrphanSweepEvery, w.SweepOrphans, worker.EveryLogger(w.d.Log), worker.EveryName("orphan_sweep"))
 	}
 	return w
 }
@@ -295,7 +298,9 @@ func (w *Worker) runConnection(ctx context.Context, specs map[string]specEntry, 
 			lastTo = t
 		}
 		rng := w.d.Engine.RangeFor(ds, lastTo)
+		began := time.Now()
 		res, err := w.d.Engine.RunDataset(ctx, spec, ds, sess, rng)
+		fetched := time.Since(began)
 		var pe *provider.Error
 		if err != nil && usedSession && errors.As(err, &pe) && pe.Reason == provider.ReasonAuthFailed {
 			// the provider no longer takes the session kept after a code: forget it and log in as usual (that may ask for a code again)
@@ -303,10 +308,12 @@ func (w *Worker) runConnection(ctx context.Context, specs map[string]specEntry, 
 			if sess, usedSession, ok = w.login(ctx, log, spec, conn, cs[i:], true); !ok {
 				return
 			}
+			began = time.Now()
 			res, err = w.d.Engine.RunDataset(ctx, spec, ds, sess, rng)
+			fetched = time.Since(began)
 		}
 		if err != nil {
-			w.failRun(ctx, log, conn, cs[i:], sess, err)
+			w.failRun(ctx, log, conn, cs[i:], sess, err, fetched)
 			return
 		}
 		every, _ := ds.Interval()
@@ -321,6 +328,8 @@ func (w *Worker) runConnection(ctx context.Context, specs map[string]specEntry, 
 			w.release(id, cs[i:])
 			return
 		}
+		w.d.Syncs.Observe(conn.ProviderID, "ok", 0, changed)
+		w.d.Syncs.Took(conn.ProviderID, fetched)
 		live.Publish(ctx, w.d.Bus, conn.WorkspaceID, conn.OwnerID, live.EntityConnections)
 		w.checkUsage(ctx, log, conn.ID, recs)
 		log.Info("synced", zap.String("dataset", cl.Dataset), zap.Int("records", len(recs)), zap.Int("changed", changed), zap.Int("skipped", res.Skipped))
@@ -384,13 +393,13 @@ func (w *Worker) login(ctx context.Context, log *zap.Logger, spec *provider.Spec
 				log.Error("keep the challenge", zap.Error(serr))
 			}
 		}
-		w.failRun(ctx, log, conn, cs, sess, err)
+		w.failRun(ctx, log, conn, cs, sess, err, 0)
 		return nil, false, false
 	}
 	return sess, false, true
 }
 
-func (w *Worker) failRun(ctx context.Context, log *zap.Logger, conn store.SyncConn, cs []store.Claim, sess *provider.Session, err error) {
+func (w *Worker) failRun(ctx context.Context, log *zap.Logger, conn store.SyncConn, cs []store.Claim, sess *provider.Session, err error, took time.Duration) {
 	if ctx.Err() != nil {
 		w.release(conn.ID, cs) // shutdown: not a failure of the provider
 		return
@@ -402,6 +411,7 @@ func (w *Worker) failRun(ctx context.Context, log *zap.Logger, conn store.SyncCo
 		f.Reason, f.Retryable, msg = pe.Reason, pe.Retryable(), pe.Message
 	}
 	log.Warn("sync failed", zap.String("reason", f.Reason), zap.String("message", sess.Mask(msg)))
+	w.d.Syncs.Took(conn.ProviderID, took)
 	w.fail(ctx, conn, cs, f)
 }
 
@@ -410,6 +420,7 @@ func (w *Worker) fail(ctx context.Context, conn store.SyncConn, cs []store.Claim
 		conn.ID = cs[0].ConnectionID
 	}
 	f.MaxPerDay = w.d.Config.MaxFailuresPerDay
+	w.d.Syncs.Observe(conn.ProviderID, f.Reason, 0, 0) // every failure of a sync, whatever step it came from
 	ch, err := w.d.Store.FailConnection(ctx, conn, names(cs), f)
 	if err != nil {
 		w.d.Log.Error("record failure", zap.String("connection", conn.ID), zap.Error(err))
