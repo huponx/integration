@@ -5,8 +5,8 @@ go 1.26.10
 require (
 	github.com/andybalholm/cascadia v1.3.5
 	github.com/google/uuid v1.6.0
-	github.com/huponx/gocommon v0.15.0
-	github.com/huponx/protogen/go v0.7.3
+	github.com/huponx/gocommon v0.15.2
+	github.com/huponx/protogen/go v0.7.4
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/prometheus/client_golang v1.25.0
 	go.uber.org/zap v1.28.0
