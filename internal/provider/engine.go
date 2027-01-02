@@ -76,7 +76,7 @@ type Limits struct {
 
 // DefaultLimits are what the service runs with.
 func DefaultLimits() Limits {
-	return Limits{Timeout: 20 * time.Second, MaxBody: 4 << 20, MaxRequests: 200, MaxItems: 50, MaxRecords: 5000, MaxRedirect: 3}
+	return Limits{Timeout: 60 * time.Second, MaxBody: 4 << 20, MaxRequests: 200, MaxItems: 50, MaxRecords: 5000, MaxRedirect: 3}
 }
 
 // Engine runs specs. HTTP must be a client that does not follow redirects (netsafe.Client): the engine follows them
